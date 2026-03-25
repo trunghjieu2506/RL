@@ -93,7 +93,32 @@ class BaseVllmGenerationWorker:
             init_kwargs["seed"] = seed
             # Need to give each DP group its own vllm cache to address:
             # https://github.com/vllm-project/vllm/issues/18851
-            env_vars["VLLM_CACHE_ROOT"] = os.path.expanduser(f"~/.cache/vllm_{seed}")
+            base_vllm_cache = os.environ.get("VLLM_CACHE_ROOT")
+            if base_vllm_cache:
+                env_vars["VLLM_CACHE_ROOT"] = os.path.join(
+                    base_vllm_cache, f"seed_{seed}"
+                )
+            else:
+                env_vars["VLLM_CACHE_ROOT"] = os.path.expanduser(
+                    f"~/.cache/vllm_{seed}"
+                )
+
+            # Isolate torch.compile cache per worker to avoid cache corruption.
+            base_inductor_cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+            if base_inductor_cache:
+                env_vars["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(
+                    base_inductor_cache, f"seed_{seed}"
+                )
+            else:
+                env_vars["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(
+                    "/tmp", f"torchinductor_{seed}"
+                )
+
+            base_xdg_cache = os.environ.get("XDG_CACHE_HOME")
+            if base_xdg_cache:
+                env_vars["XDG_CACHE_HOME"] = os.path.join(
+                    base_xdg_cache, f"seed_{seed}"
+                )
 
         # Check if this worker is part of a parallel group (TP or TP+PP).
         # A worker is part of a parallel group if it's a secondary member (local_bundle_indices is None)

@@ -517,6 +517,44 @@ def destroy_parallel_state():
     runtime_env=get_runtime_env_for_policy_worker("megatron_policy_worker")
 )  # pragma: no cover
 class MegatronPolicyWorker(AbstractPolicyWorker, ColocatablePolicyInterface):
+    @staticmethod
+    def configure_worker(
+        num_gpus: int | float, bundle_indices: Optional[tuple[int, list[int]]] = None
+    ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
+        """Provide worker-specific environment overrides for Ray actor startup.
+
+        We isolate TorchInductor cache per worker to avoid concurrent cache file races
+        while still keeping cache reuse across runs under a shared root directory.
+        """
+        resources: dict[str, Any] = {"num_gpus": num_gpus}
+        env_vars: dict[str, str] = {}
+        init_kwargs: dict[str, Any] = {}
+
+        worker_key = 0
+        if bundle_indices is not None:
+            node_idx, local_bundle_indices = bundle_indices
+            # For policy workers we generally have one bundle index per worker.
+            # Include node index so workers on different nodes don't share a path.
+            local_bundle_idx = local_bundle_indices[0]
+            worker_key = node_idx * 1024 + local_bundle_idx
+
+        base_cache_root = os.environ.get("CACHE_ROOT")
+        base_inductor_cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+        if base_inductor_cache:
+            inductor_root = base_inductor_cache
+        elif base_cache_root:
+            inductor_root = os.path.join(base_cache_root, "torchinductor_cache")
+        else:
+            inductor_root = os.path.join("/tmp", "torchinductor_cache")
+
+        inductor_cache_dir = os.path.join(
+            inductor_root, "megatron_policy_worker", f"rank_{worker_key}"
+        )
+        os.makedirs(inductor_cache_dir, exist_ok=True)
+        env_vars["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache_dir
+
+        return resources, env_vars, init_kwargs
+
     def __repr__(self):
         """Customizes the actor's prefix in the Ray logs.
 
