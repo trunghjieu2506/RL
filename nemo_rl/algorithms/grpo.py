@@ -40,6 +40,7 @@ from nemo_rl.algorithms.reward_functions import (
 from nemo_rl.algorithms.utils import (
     calculate_baseline_and_std_per_prompt,
     log_generation_metrics_to_wandb,
+    log_vllm_engine_metrics_to_wandb,
     print_performance_metrics,
     set_seed,
 )
@@ -905,6 +906,25 @@ def _should_use_nemo_gym(master_config: MasterConfig) -> bool:
     return should_use_nemo_gym
 
 
+def _summarize_memory_stats(
+    stats_list: list[dict[str, int]], phase: str
+) -> dict[str, float]:
+    if not stats_list:
+        return {}
+
+    key_map = {
+        "allocated_bytes": "allocated_gb_max",
+        "reserved_bytes": "reserved_gb_max",
+        "max_allocated_bytes": "peak_allocated_gb_max",
+        "max_reserved_bytes": "peak_reserved_gb_max",
+    }
+    summary: dict[str, float] = {}
+    for src_key, dst_key in key_map.items():
+        max_bytes = max(s.get(src_key, 0) for s in stats_list)
+        summary[f"{phase}/{dst_key}"] = max_bytes / (1024**3)
+    return summary
+
+
 def refit_policy_generation(
     policy: ColocatablePolicyInterface,
     policy_generation: GenerationInterface,
@@ -1018,6 +1038,7 @@ def grpo_train(
         NEED_REFIT = False
     POLICY_GENERATION_STALE = True  # tracks if generation needs a refit before running
     assert policy_generation is not None  # for mypy type check
+    vllm_engine_metrics_state: dict[str, Any] = {}
 
     # Check if we need to sync KV cache scales
     # When fallback to policy as the policy_generation, we use getattr to check.
@@ -1205,7 +1226,6 @@ def grpo_train(
                             ],
                             greedy=False,
                         )
-                    policy_generation.finish_generation()
                     # Collect vLLM logger metrics for performance reporting after each generation step
                     # inflight batch sizes and num pending samples are collected from each vLLM worker
                     if policy_generation is not None and hasattr(
@@ -1216,6 +1236,77 @@ def grpo_train(
                         )
                     else:
                         vllm_logger_metrics = {}
+                    if policy_generation is not None and hasattr(
+                        policy_generation, "get_vllm_engine_metrics"
+                    ):
+                        vllm_engine_metrics = (
+                            policy_generation.get_vllm_engine_metrics()
+                        )
+                    else:
+                        vllm_engine_metrics = {}
+                    policy_generation.finish_generation()
+                    
+                    # # Process vLLM metrics for throughput optimization
+                    # vllm_perf_metrics = {}
+                    # if vllm_logger_metrics:
+                    #     # Extract KV cache usage percentage (critical for memory optimization)
+                    #     kv_cache_usage = vllm_logger_metrics.get("kv_cache_usage_perc", {})
+                    #     if kv_cache_usage:
+                    #         all_kv_usage = []
+                    #         for dp_idx, usage_list in kv_cache_usage.items():
+                    #             all_kv_usage.extend(usage_list)
+                    #         if all_kv_usage:
+                    #             vllm_perf_metrics["vllm/kv_cache_usage_mean"] = np.mean(all_kv_usage).item()
+                    #             vllm_perf_metrics["vllm/kv_cache_usage_max"] = np.max(all_kv_usage).item()
+                    #             vllm_perf_metrics["vllm/kv_cache_usage_min"] = np.min(all_kv_usage).item()
+                        
+                    #     # Extract inflight batch sizes (indicates batching efficiency)
+                    #     inflight_batches = vllm_logger_metrics.get("inflight_batch_sizes", {})
+                    #     if inflight_batches:
+                    #         all_batch_sizes = []
+                    #         for dp_idx, batch_list in inflight_batches.items():
+                    #             all_batch_sizes.extend(batch_list)
+                    #         if all_batch_sizes:
+                    #             vllm_perf_metrics["vllm/inflight_batch_size_mean"] = np.mean(all_batch_sizes).item()
+                    #             vllm_perf_metrics["vllm/inflight_batch_size_max"] = np.max(all_batch_sizes).item()
+                        
+                    #     # Extract pending samples (indicates queuing/backpressure)
+                    #     pending_samples = vllm_logger_metrics.get("num_pending_samples", {})
+                    #     if pending_samples:
+                    #         all_pending = []
+                    #         for dp_idx, pending_list in pending_samples.items():
+                    #             all_pending.extend(pending_list)
+                    #         if all_pending:
+                    #             vllm_perf_metrics["vllm/pending_samples_mean"] = np.mean(all_pending).item()
+                    #             vllm_perf_metrics["vllm/pending_samples_max"] = np.max(all_pending).item()
+                        
+                    #     # Extract generation tokens (throughput indicator)
+                    #     gen_tokens = vllm_logger_metrics.get("generation_tokens", {})
+                    #     if gen_tokens:
+                    #         all_gen_tokens = []
+                    #         for dp_idx, token_list in gen_tokens.items():
+                    #             all_gen_tokens.extend(token_list)
+                    #         if all_gen_tokens:
+                    #             vllm_perf_metrics["vllm/generation_tokens_total"] = np.sum(all_gen_tokens).item()
+                    #             vllm_perf_metrics["vllm/generation_tokens_mean"] = np.mean(all_gen_tokens).item()
+                        
+                    #     # Print summary for quick monitoring
+                    #     if vllm_perf_metrics:
+                    #         print("\n" + "="*60)
+                    #         print("vLLM Performance Metrics:")
+                    #         print("="*60)
+                    #         if "vllm/kv_cache_usage_mean" in vllm_perf_metrics:
+                    #             print(f"  KV Cache Usage: {vllm_perf_metrics['vllm/kv_cache_usage_mean']:.1f}% "
+                    #                   f"(max: {vllm_perf_metrics['vllm/kv_cache_usage_max']:.1f}%)")
+                    #         if "vllm/inflight_batch_size_mean" in vllm_perf_metrics:
+                    #             print(f"  Inflight Batch Size: {vllm_perf_metrics['vllm/inflight_batch_size_mean']:.1f} "
+                    #                   f"(max: {vllm_perf_metrics['vllm/inflight_batch_size_max']:.0f})")
+                    #         if "vllm/pending_samples_mean" in vllm_perf_metrics:
+                    #             print(f"  Pending Samples: {vllm_perf_metrics['vllm/pending_samples_mean']:.1f} "
+                    #                   f"(max: {vllm_perf_metrics['vllm/pending_samples_max']:.0f})")
+                    #         if "vllm/generation_tokens_total" in vllm_perf_metrics:
+                    #             print(f"  Generation Tokens: {vllm_perf_metrics['vllm/generation_tokens_total']:.0f} total")
+                    #         print("="*60 + "\n", flush=True)
 
                 repeated_batch = scale_rewards(
                     repeated_batch, master_config["grpo"]["reward_scaling"]
@@ -1338,6 +1429,8 @@ def grpo_train(
                     policy.prepare_for_lp_inference()
 
                 print("▶ Computing logprobs...", flush=True)
+                if hasattr(policy, "reset_peak_memory_stats"):
+                    policy.reset_peak_memory_stats()
                 with timer.time("policy_and_reference_logprobs"):
                     fprop_logprobs = policy.get_logprobs(train_data)["logprobs"]
                     reference_logprobs = policy.get_reference_policy_logprobs(
@@ -1409,6 +1502,11 @@ def grpo_train(
                                 f" → {masked_correct_pct:.2%}",
                                 flush=True,
                             )
+                if hasattr(policy, "get_memory_stats"):
+                    mem_stats = policy.get_memory_stats()
+                    mem_metrics = _summarize_memory_stats(mem_stats, "logprob")
+                    if mem_metrics:
+                        logger.log_metrics(mem_metrics, total_steps + 1, prefix="memory")
 
                 print("▶ Preparing for training...", flush=True)
                 with timer.time("training_prep"):
@@ -1416,8 +1514,15 @@ def grpo_train(
                     POLICY_GENERATION_STALE = True
 
                 print("▶ Training policy...", flush=True)
+                if hasattr(policy, "reset_peak_memory_stats"):
+                    policy.reset_peak_memory_stats()
                 with timer.time("policy_training"):
                     train_results = policy.train(train_data, loss_fn)
+                if hasattr(policy, "get_memory_stats"):
+                    mem_stats = policy.get_memory_stats()
+                    mem_metrics = _summarize_memory_stats(mem_stats, "training")
+                    if mem_metrics:
+                        logger.log_metrics(mem_metrics, total_steps + 1, prefix="memory")
 
                 # Recompute KV scales after policy training if needed
                 if sync_kv_scales:
@@ -1670,6 +1775,12 @@ def grpo_train(
                     ],
                     logger,
                 )
+                vllm_engine_metrics_state = log_vllm_engine_metrics_to_wandb(
+                    vllm_engine_metrics,
+                    total_steps + 1,
+                    logger,
+                    vllm_engine_metrics_state,
+                )
 
             # Plot ISL/OSL/ISL+OSL histograms to wandb
             if (
@@ -1736,6 +1847,9 @@ def grpo_train(
                 performance_metrics, total_steps + 1, prefix="performance"
             )
             logger.log_metrics(timing_metrics, total_steps + 1, prefix="timing/train")
+            # # Log vLLM performance metrics for throughput optimization
+            # if 'vllm_perf_metrics' in locals() and vllm_perf_metrics:
+            #     logger.log_metrics(vllm_perf_metrics, total_steps + 1, prefix="vllm")
 
             # Reset the batch and set dynamic_sampling_num_gen_batches to 0
             batch_cache = None
@@ -2360,6 +2474,8 @@ def async_grpo_train(
                     policy.prepare_for_lp_inference()
 
                 print("▶ Computing logprobs...")
+                if hasattr(policy, "reset_peak_memory_stats"):
+                    policy.reset_peak_memory_stats()
                 with timer.time("policy_and_reference_logprobs"):
                     fprop_logprobs = policy.get_logprobs(train_data)["logprobs"]
                     reference_logprobs = policy.get_reference_policy_logprobs(
@@ -2431,6 +2547,11 @@ def async_grpo_train(
                                 f" → {masked_correct_pct:.2%}",
                                 flush=True,
                             )
+                if hasattr(policy, "get_memory_stats"):
+                    mem_stats = policy.get_memory_stats()
+                    mem_metrics = _summarize_memory_stats(mem_stats, "logprob")
+                    if mem_metrics:
+                        logger.log_metrics(mem_metrics, step + 1, prefix="memory")
 
                 print("▶ Preparing for training...")
                 with timer.time("training_prep"):
@@ -2438,11 +2559,19 @@ def async_grpo_train(
                     POLICY_GENERATION_STALE = True
 
                 print("▶ Training policy...")
+                if hasattr(policy, "reset_peak_memory_stats"):
+                    policy.reset_peak_memory_stats()
                 with timer.time("policy_training"):
                     train_results = policy.train(train_data, loss_fn)
+                if hasattr(policy, "get_memory_stats"):
+                    mem_stats = policy.get_memory_stats()
+                    mem_metrics = _summarize_memory_stats(mem_stats, "training")
+                    if mem_metrics:
+                        logger.log_metrics(mem_metrics, step + 1, prefix="memory")
 
                 print("🔄 Synchronizing policy weights to trajectory collector…")
                 vllm_logger_metrics = None
+                vllm_engine_metrics = {}
                 if NEED_REFIT:
                     # Measure pending-generation wait as exposed_generation time
                     print("🔄 Coordinating with trajectory collector before refit...")
@@ -2459,6 +2588,14 @@ def async_grpo_train(
                         )
                     else:
                         vllm_logger_metrics = {}
+                    if policy_generation is not None and hasattr(
+                        policy_generation, "get_vllm_engine_metrics"
+                    ):
+                        vllm_engine_metrics = (
+                            policy_generation.get_vllm_engine_metrics()
+                        )
+                    else:
+                        vllm_engine_metrics = {}
 
                     # Only the actual refit/weight transfer should be counted as weight_sync
                     print("🔄 Performing policy generation refit...")
@@ -2689,6 +2826,12 @@ def async_grpo_train(
                         "vllm_metrics_logger_interval"
                     ],
                     logger,
+                )
+                vllm_engine_metrics_state = log_vllm_engine_metrics_to_wandb(
+                    vllm_engine_metrics,
+                    step + 1,
+                    logger,
+                    vllm_engine_metrics_state,
                 )
 
             # Plot ISL/OSL/ISL+OSL histograms to wandb
