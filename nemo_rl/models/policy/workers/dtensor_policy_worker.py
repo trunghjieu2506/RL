@@ -1799,6 +1799,19 @@ class DTensorPolicyWorker(AbstractPolicyWorker, ColocatablePolicyInterface):
 
         torch.cuda.empty_cache()
 
+    @wrap_with_nvtx_name("dtensor_policy_worker/reset_peak_memory_stats")
+    def reset_peak_memory_stats(self) -> None:
+        torch.cuda.reset_peak_memory_stats()
+
+    @wrap_with_nvtx_name("dtensor_policy_worker/get_memory_stats")
+    def get_memory_stats(self) -> dict[str, int]:
+        return {
+            "allocated_bytes": int(torch.cuda.memory_allocated()),
+            "reserved_bytes": int(torch.cuda.memory_reserved()),
+            "max_allocated_bytes": int(torch.cuda.max_memory_allocated()),
+            "max_reserved_bytes": int(torch.cuda.max_memory_reserved()),
+        }
+
     @torch.no_grad()
     @wrap_with_nvtx_name("dtensor_policy_worker/offload_before_refit")
     def offload_before_refit(self) -> None:

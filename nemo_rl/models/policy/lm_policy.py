@@ -14,7 +14,7 @@
 import os
 import warnings
 from collections import defaultdict
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 
 import numpy as np
 import ray
@@ -653,6 +653,16 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             "prepare_for_lp_inference"
         )
         ray.get(futures)
+
+    def reset_peak_memory_stats(self) -> None:
+        futures = self.worker_group.run_all_workers_single_data(
+            "reset_peak_memory_stats"
+        )
+        ray.get(futures)
+
+    def get_memory_stats(self) -> list[dict[str, int]]:
+        futures = self.worker_group.run_all_workers_single_data("get_memory_stats")
+        return cast(list[dict[str, int]], ray.get(futures))
 
     def finish_generation(self, *args: Any, **kwargs: Any) -> bool:
         # We don't need to do anything here
